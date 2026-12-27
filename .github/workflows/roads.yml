@@ -1,0 +1,44 @@
+name: Build road map
+on:
+  schedule:
+    - cron: "43 2 3 * *" # the 3rd of each month, 02:43 UTC
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency: roads
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SOURCE: https://download.geofabrik.de/europe/united-kingdom-latest.osm.pbf
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with: {python-version: "3.12"}
+      - name: Tools
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -yqq osmium-tool
+          pip install -q pyvalhalla==3.9.3
+          df -h .
+      - name: Download OpenStreetMap
+        run: |
+          curl -fsSL --retry 3 -o uk.osm.pbf "$SOURCE"
+          curl -fsSL --retry 3 -o uk.md5 "$SOURCE.md5"
+          test "$(cut -d' ' -f1 uk.md5)" = "$(md5sum uk.osm.pbf | cut -d' ' -f1)"
+      - name: Build and check
+        run: roads/build.sh uk.osm.pbf out
+      - name: Publish
+        run: |
+          rm uk.osm.pbf
+          day=$(date -u +%F); file=roads-$day.tar.xz
+          xz -6 -T0 -c out/roads.tar > "$file"
+          jq -n --arg updated "$day" --arg file "$file" --argjson download "$(stat -c%s "$file")" --argjson size "$(stat -c%s out/roads.tar)" \
+            --arg sha256 "$(sha256sum out/roads.tar | cut -d' ' -f1)" '{schema:1,$updated,$file,$download,$size,$sha256}' > roads.json
+          cat roads.json
+          gh release view roads >/dev/null 2>&1 || gh release create roads --title "UK road map" --notes "Roads and speed limits for the Campo app, rebuilt monthly. © OpenStreetMap contributors, ODbL 1.0. Built with Valhalla."
+          # The map goes up before the note that points to it, so an app never finds a missing file.
+          gh release upload roads "$file" --clobber
+          gh release upload roads roads.json --clobber
+          gh release view roads --json assets -q '.assets[].name' | grep '^roads-' | sort -r | tail -n +3 | xargs -r -I{} gh release delete-asset roads {} -y
